@@ -1,0 +1,52 @@
+name: Check PostgreSQL lock timeout options
+on:
+  push:
+    branches: [checks/postgres-110]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply the patch to ff78eae57
+        run: |
+          git init -q source
+          git -C source fetch -q --depth=1 https://github.com/gopherium/framework.git ff78eae57a3caf30180eed715f3d31e35c303eb5
+          git -C source checkout -q --detach FETCH_HEAD
+          git -C source apply ../change.patch
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: source/dbkit/postgres/go.mod
+          cache: false
+      - name: Test both views of a pool with PostgreSQL 18
+        working-directory: source/dbkit/postgres
+        env:
+          DBKIT_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5434/postgres?sslmode=disable
+        run: |
+          gofmt -d open.go open_test.go
+          go test -count=1 -race -covermode=atomic -coverprofile=cover.out ./...
+          go tool cover -func=cover.out | grep -E 'open.go|total:'
+      - name: Lint PostgreSQL
+        if: success() || failure()
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.14.0
+          install-mode: goinstall
+          working-directory: source/dbkit/postgres
+          skip-cache: true

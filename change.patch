@@ -1,0 +1,144 @@
+diff --git a/dbkit/postgres/CHANGELOG.md b/dbkit/postgres/CHANGELOG.md
+index 807887e..7ccba3a 100644
+--- a/dbkit/postgres/CHANGELOG.md
++++ b/dbkit/postgres/CHANGELOG.md
+@@ -12,6 +12,8 @@ Releases of this module are tagged `dbkit/postgres/vX.Y.Z`.
+ 
+ ### Added
+ 
++- `Options.LockTimeout` limits each wait for a PostgreSQL lock on every connection in the pool.
++  Its zero value preserves the address or server setting.
+ - `PoolSizeSettingError`, whose `Key` names the pool size setting that `Open` rejects in an address.
+ - `Migrations.StatementsByVersion`, a statement for each SQL migration version, which `Migrate` runs in the version's own transaction.
+ 
+diff --git a/dbkit/postgres/open.go b/dbkit/postgres/open.go
+index 6db70a5..c1b81a9 100644
+--- a/dbkit/postgres/open.go
++++ b/dbkit/postgres/open.go
+@@ -7,6 +7,8 @@ import (
+ 	"database/sql"
+ 	"fmt"
+ 	"math"
++	"strconv"
++	"time"
+ 
+ 	"github.com/jackc/pgx/v5"
+ 	"github.com/jackc/pgx/v5/pgxpool"
+@@ -58,10 +60,16 @@ func (e *PoolSizeSettingError) Unwrap() error {
+ 	return dbkit.ErrAddress
+ }
+ 
++// maxLockTimeout is the longest lock wait PostgreSQL accepts in milliseconds.
++const maxLockTimeout = math.MaxInt32 * time.Millisecond
++
+ // Options configures one PostgreSQL pool. MaxConns is required.
+ type Options struct {
+ 	// MaxConns caps the connections the pool and its database/sql view hold together, from 2 to 2147483647.
+ 	MaxConns int
++	// LockTimeout caps each wait for a lock, from 1ms to 596h31m23.647s, rounded down to milliseconds.
++	// Zero leaves the address or server setting in place. A positive value overrides the address.
++	LockTimeout time.Duration
+ }
+ 
+ // check returns the error for the first option Open refuses.
+@@ -71,6 +79,10 @@ func (o Options) check() error {
+ 		return fmt.Errorf("dbkit: the option MaxConns must be 2 or more, got %d", o.MaxConns)
+ 	case o.MaxConns > math.MaxInt32:
+ 		return fmt.Errorf("dbkit: the option MaxConns must be %d or less, got %d", math.MaxInt32, o.MaxConns)
++	case o.LockTimeout != 0 && o.LockTimeout < time.Millisecond:
++		return fmt.Errorf("dbkit: the option LockTimeout must be zero or 1ms or more, got %v", o.LockTimeout)
++	case o.LockTimeout > maxLockTimeout:
++		return fmt.Errorf("dbkit: the option LockTimeout must be %v or less, got %v", maxLockTimeout, o.LockTimeout)
+ 	}
+ 	return nil
+ }
+@@ -98,6 +110,9 @@ func Open(address string, opts Options) (*Handle, error) {
+ 	config.MaxConns = int32(opts.MaxConns)
+ 	config.MinConns = 0
+ 	config.MinIdleConns = 0
++	if opts.LockTimeout > 0 {
++		config.ConnConfig.RuntimeParams["lock_timeout"] = strconv.FormatInt(opts.LockTimeout.Milliseconds(), 10)
++	}
+ 	pool := must(pgxpool.NewWithConfig(context.Background(), config))
+ 	return &Handle{Pool: pool, DB: stdlib.OpenDBFromPool(pool)}, nil
+ }
+diff --git a/dbkit/postgres/open_test.go b/dbkit/postgres/open_test.go
+index 4314a62..ba2adc2 100644
+--- a/dbkit/postgres/open_test.go
++++ b/dbkit/postgres/open_test.go
+@@ -19,6 +19,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgconn"
+ 	"github.com/peterldowns/pgtestdb"
+ 
+ 	"github.com/gopherium/framework/dbkit"
+@@ -495,6 +496,67 @@ func TestOpenAcceptsTheShortestIdleTime(t *testing.T) {
+ 	}
+ }
+ 
++func TestOpenLeavesTheLockTimeoutAloneByDefault(t *testing.T) {
++	t.Parallel()
++
++	address := openUnreachable(t)
++	h := mustOpen(t, address, openMaxConns)
++	if got, ok := h.Pool.Config().ConnConfig.RuntimeParams["lock_timeout"]; ok {
++		t.Errorf("lock_timeout = %q, want the server default", got)
++	}
++	h = mustOpen(t, address+"&lock_timeout=2s", openMaxConns)
++	if got := h.Pool.Config().ConnConfig.RuntimeParams["lock_timeout"]; got != "2s" {
++		t.Errorf("lock_timeout = %q, want the address setting 2s", got)
++	}
++}
++
++func TestOpenChecksLockTimeoutInMilliseconds(t *testing.T) {
++	t.Parallel()
++
++	const longest = math.MaxInt32 * time.Millisecond
++	for _, wait := range []time.Duration{-1, time.Millisecond - 1, longest + 1} {
++		h, err := postgres.Open(openUnreachable(t), postgres.Options{MaxConns: openMaxConns, LockTimeout: wait})
++		if err == nil {
++			_ = h.Close()
++			t.Errorf("Open() accepted LockTimeout %v", wait)
++		} else if !strings.Contains(err.Error(), "LockTimeout") {
++			t.Errorf("Open() error = %v, want the option name LockTimeout", err)
++		}
++	}
++	for _, wait := range []time.Duration{time.Millisecond, 1500 * time.Microsecond, longest} {
++		h, err := postgres.Open(openUnreachable(t)+"&lock_timeout=2s",
++			postgres.Options{MaxConns: openMaxConns, LockTimeout: wait})
++		if err != nil {
++			t.Fatalf("Open() with LockTimeout %v returned %v", wait, err)
++		}
++		got := h.Pool.Config().ConnConfig.RuntimeParams["lock_timeout"]
++		_ = h.Close()
++		if want := strconv.FormatInt(wait.Milliseconds(), 10); got != want {
++			t.Errorf("lock_timeout = %q, want %q", got, want)
++		}
++	}
++}
++
++func TestLockTimeoutStopsAWaitOnAnotherConnection(t *testing.T) {
++	t.Parallel()
++
++	h, err := postgres.Open(openFresh(t), postgres.Options{MaxConns: openSmallestCap, LockTimeout: openShortWait})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = h.Close() })
++	classifyMustExec(t, h.DB, classifySchema)
++	classifyHoldRow(t, h.DB)
++
++	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
++	defer cancel()
++	_, err = h.Pool.Exec(ctx, "UPDATE classify_locks SET n = n + 1 WHERE id = 1")
++	var pgErr *pgconn.PgError
++	if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
++		t.Errorf("UPDATE error = %v, want PostgreSQL lock timeout (55P03)", err)
++	}
++}
++
+ func TestBothViewsShareTheCap(t *testing.T) {
+ 	t.Parallel()
+ 
